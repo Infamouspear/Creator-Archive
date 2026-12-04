@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import threading
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 DATA = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "CreatorArchive"
 DEFAULTS = {
     "root": str(Path.home() / "Videos" / "Creator Archive"),
@@ -18,6 +19,7 @@ DEFAULTS = {
     "Videos": True, "Shorts": True, "Livestreams": True,
     "startup": False, "background": False, "notify": False,
     "auto_update": False, "release_repo": "",
+    "playback": "Play in Creator Archive", "vlc_path": "",
 }
 TABS = {"Videos": "videos", "Shorts": "shorts", "Livestreams": "streams"}
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -55,6 +57,25 @@ def safe_name(value, limit=75):
 
 def video_folder(title, ident):
     return f"{safe_name(title, 48)} [{ident}]"
+
+
+def archive_drive(path):
+    drive = Path(path).anchor
+    if not drive or not Path(drive).is_dir():
+        raise RuntimeError(f"Archive drive unavailable: {drive or path}. Reconnect it and try again.")
+
+
+def media_exists(path):
+    if not path:
+        return False
+    archive_drive(path)
+    try:
+        info = Path(path).stat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise RuntimeError(f"Archive storage unavailable: {Path(path).parent}") from error
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
 
 
 def tool(name):
@@ -203,6 +224,12 @@ class Archive:
                                   (creator,)).fetchall()
             return db.execute("SELECT * FROM videos ORDER BY queue_time DESC, discovered DESC").fetchall()
 
+    def library(self):
+        with self.db() as db:
+            return db.execute("""SELECT v.*, c.name AS creator_name FROM videos v
+                JOIN creators c ON c.id=v.creator WHERE v.path IS NOT NULL
+                ORDER BY coalesce(v.uploaded, v.discovered) DESC, v.id""").fetchall()
+
     def add(self, value, baseline):
         url = channel_url(value)
         info = flat(url, first=True)
@@ -240,20 +267,23 @@ class Archive:
             db.execute("UPDATE creators SET config=? WHERE id=?", (json.dumps(config), creator))
 
     def verify(self):
+        archive_drive(self.settings()["root"])
         with self.db() as db:
-            rows = db.execute("SELECT id,path FROM videos WHERE state='Archived'").fetchall()
-            for row in rows:
-                if not row["path"]:
-                    exists = False
-                else:
-                    try:
-                        exists = Path(row["path"]).stat().st_size > 0
-                    except FileNotFoundError:
-                        exists = False
-                    except OSError:
-                        continue
-                if not exists:
-                    db.execute("UPDATE videos SET state='Missing' WHERE id=? AND state='Archived'", (row["id"],))
+            db.execute("BEGIN IMMEDIATE")
+            self.reconcile_files(db)
+
+    @staticmethod
+    def reconcile_files(db, creator=None):
+        rows = db.execute("""SELECT id,path,state FROM videos
+            WHERE (? IS NULL OR creator=?) AND
+                (state='Archived' OR (path IS NOT NULL AND state IN ('Missing','Pending','Queued')))""",
+                          (creator, creator)).fetchall()
+        for row in rows:
+            exists = media_exists(row["path"])
+            if row["state"] == "Archived" and not exists:
+                db.execute("UPDATE videos SET state='Missing',error='Archived file is missing' WHERE id=?", (row["id"],))
+            elif row["state"] != "Archived" and exists:
+                db.execute("UPDATE videos SET state='Archived',queue_time=NULL,error=NULL WHERE id=?", (row["id"],))
 
     def scan(self, creator_id):
         with self.scan_lock:
@@ -265,6 +295,7 @@ class Archive:
                                      (creator_id, now())).lastrowid
             self.scanning = creator["name"]
             try:
+                archive_drive(self.settings()["root"])
                 config = json.loads(creator["config"])
                 found = {}
                 for category in ("Shorts", "Livestreams", "Videos"):
@@ -276,14 +307,18 @@ class Archive:
                     for entry in info.get("entries") or []:
                         if not entry or not VIDEO_ID.fullmatch(entry.get("id") or ""):
                             continue
-                        found.setdefault(entry["id"], (category, entry))
-                self.verify()
+                        previous = found.get(entry["id"])
+                        if not previous or (config[category] and not config[previous[0]]):
+                            found[entry["id"]] = category, entry
                 stamp = now()
                 with self.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
                     current = db.execute("SELECT * FROM creators WHERE id=?", (creator_id,)).fetchone()
                     if not current["active"] or self.stop.is_set():
                         raise RuntimeError("Scan interrupted.")
                     config = json.loads(current["config"])
+                    archive_drive(self.settings()["root"])
+                    self.reconcile_files(db, creator_id)
                     for ident, (category, entry) in found.items():
                         live = entry.get("live_status") in {"is_live", "is_upcoming", "post_live"}
                         availability = entry.get("availability")
@@ -303,12 +338,22 @@ class Archive:
                            VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
                            title=excluded.title, uploaded=coalesce(excluded.uploaded,videos.uploaded),
                            thumbnail=coalesce(excluded.thumbnail,videos.thumbnail),
-                           state=CASE WHEN videos.state='Unavailable' THEN excluded.state ELSE videos.state END,
-                           queue_time=CASE WHEN videos.state='Unavailable' THEN excluded.queue_time
-                                           ELSE videos.queue_time END""",
+                           state=CASE
+                             WHEN videos.state='Unavailable' THEN excluded.state
+                             WHEN videos.state IN ('Missing','Pending') AND excluded.state='Queued' THEN 'Queued'
+                             WHEN videos.state='Missing' AND excluded.state='Pending' AND ? THEN 'Pending'
+                             ELSE videos.state END,
+                           queue_time=CASE
+                             WHEN videos.state='Unavailable' OR
+                               (videos.state IN ('Missing','Pending') AND excluded.state='Queued')
+                             THEN excluded.queue_time ELSE videos.queue_time END,
+                           error=CASE WHEN videos.state IN ('Unavailable','Missing','Pending')
+                               AND excluded.state='Queued' THEN NULL ELSE videos.error END
+                           WHERE videos.creator=excluded.creator""",
                                    (ident, creator_id, entry.get("title") or ident, category, entry.get("upload_date"),
                                     thumbs[-1].get("url") if thumbs else entry.get("thumbnail"), stamp, state,
-                                    stamp if state == "Queued" else None, json.dumps({"availability": availability})))
+                                    stamp if state == "Queued" else None, json.dumps({"availability": availability}),
+                                    enabled and not live and not restricted))
                     db.execute("UPDATE creators SET last_scan=?, baseline=NULL WHERE id=?", (stamp, creator_id))
                     db.execute("UPDATE scans SET finished=?, result='Success', count=? WHERE id=?",
                                (stamp, len(found), scan_id))
@@ -337,11 +382,20 @@ class Archive:
         with self.queue_lock, self.db() as db:
             if self.paused.is_set() or self.stop.is_set():
                 return False
+            db.execute("BEGIN IMMEDIATE")
             item = db.execute("""SELECT v.*, c.name, c.config FROM videos v JOIN creators c
                 ON c.id=v.creator WHERE v.state='Queued' ORDER BY v.queue_time,v.id LIMIT 1""").fetchone()
             if item is None:
                 return False
+            try:
+                archive_drive(self.settings()["root"])
+                exists = media_exists(item["path"])
+            except RuntimeError:
+                return False
             self.cancel.clear()
+            if exists:
+                db.execute("UPDATE videos SET state='Archived',queue_time=NULL,error=NULL WHERE id=?", (item["id"],))
+                return True
             db.execute("UPDATE videos SET state='Downloading' WHERE id=?", (item["id"],))
         self.progress = f"Starting {item['title']}"
         try:
@@ -361,6 +415,7 @@ class Archive:
     def download(self, item):
         ident = item["id"]
         settings = self.settings()
+        archive_drive(settings["root"])
         with self.db() as db:
             folder_key = "folder:" + item["creator"]
             stored = db.execute("SELECT value FROM settings WHERE key=?", (folder_key,)).fetchone()

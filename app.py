@@ -17,6 +17,8 @@ from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 from engine import Archive, DATA, NO_WINDOW, TABS, VERSION, tool
+from library import Library
+from playback import BUILT_IN, EXTERNAL
 from updater import download_installer, find_update
 
 TASK = "Creator Archive Background"
@@ -73,6 +75,7 @@ class App:
         self.images = ThreadPoolExecutor(max_workers=2)
         self.thumbnail_cache = {}
         self.thumbnail_urls = set()
+        self.thumbnail_waiters = {}
         self.messages = SimpleQueue()
         self.current = None
         self.settings_dirty = False
@@ -139,10 +142,11 @@ class App:
         ttk.Separator(body, orient="vertical").pack(side="left", fill="y")
         content = ttk.Frame(body)
         content.pack(side="left", fill="both", expand=True)
-        self.dashboard, self.detail, self.downloads, self.settings_page = [
-            ttk.Frame(content, padding=(18, 16)) for _ in range(4)]
+        self.dashboard, self.detail, self.downloads, self.settings_page, library_page, watch = [
+            ttk.Frame(content, padding=(18, 16)) for _ in range(6)]
+        self.library = Library(self, library_page, watch, BG)
         self.nav = {}
-        for page, name in ((self.dashboard, "Creators"), (self.downloads, "Downloads"),
+        for page, name in ((self.dashboard, "Creators"), (library_page, "Library"), (self.downloads, "Downloads"),
                            (self.settings_page, "Settings")):
             button = ttk.Button(sidebar, text=name, style="Nav.TButton", width=17,
                                 command=lambda page=page: self.show_page(page))
@@ -187,11 +191,17 @@ class App:
         return view
 
     def show_page(self, page):
+        if self.page == self.library.watch and page != self.library.watch:
+            self.library.stop()
         if self.page:
             self.page.pack_forget()
         self.page = page
         page.pack(fill="both", expand=True)
         active = self.dashboard if page == self.detail else page
+        if page == self.library.watch:
+            active = self.library.page
+        if page == self.library.page:
+            self.library.refresh()
         for destination, button in self.nav.items():
             button.configure(style="Selected.Nav.TButton" if destination == active else "Nav.TButton")
 
@@ -404,7 +414,19 @@ class App:
 
     def setup_settings(self):
         ttk.Label(self.settings_page, text="Settings", style="Title.TLabel").pack(anchor="w", pady=(0, 10))
-        page = self.settings_page
+        canvas = tk.Canvas(self.settings_page, background=BG, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(self.settings_page, orient="vertical", command=canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        canvas.configure(yscrollcommand=scrollbar.set, yscrollincrement=30)
+        canvas.pack(side="left", fill="both", expand=True)
+        page = ttk.Frame(canvas)
+        window = canvas.create_window(0, 0, anchor="nw", window=page)
+        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
+        page.bind("<Configure>", lambda event: canvas.configure(scrollregion=canvas.bbox("all")))
+        def scroll(event):
+            if self.page == self.settings_page:
+                canvas.yview_scroll(-int(event.delta / 120), "units")
+        self.root.bind_all("<MouseWheel>", scroll, add="+")
         self.options = {}
         settings = self.archive.settings()
         for key, title, choices in (
@@ -415,6 +437,13 @@ class App:
             row = self.field(page, title, var, choices)
             if key == "root":
                 ttk.Button(row, text="Browse", command=self.browse).pack(side="right", padx=6)
+        ttk.Label(page, text="Playback", font=("Segoe UI", 13, "bold")).pack(anchor="w", pady=(10, 4))
+        for key, title, choices in (("playback", "Default player", (BUILT_IN, EXTERNAL)),
+                                    ("vlc_path", "VLC executable", None)):
+            var = self.options[key] = tk.StringVar(value=settings[key])
+            row = self.field(page, title, var, choices)
+            if key == "vlc_path":
+                ttk.Button(row, text="Browse", command=self.browse_vlc).pack(side="right", padx=6)
         for key, title in [
             *((tab, f"Include {tab.lower()} by default") for tab in TABS),
             ("startup", "Scan at Windows sign-in"), ("background", "Scan while the window is closed"),
@@ -452,6 +481,12 @@ class App:
         folder = filedialog.askdirectory(parent=self.root)
         if folder:
             self.options["root"].set(folder)
+
+    def browse_vlc(self):
+        path = self.library.browse()
+        if path:
+            self.options["vlc_path"].set(path)
+            self.archive.save({"vlc_path": path})
 
     def open_tools(self):
         folder = DATA / "tools"
@@ -508,6 +543,10 @@ class App:
         values = {key: var.get() for key, var in self.options.items()}
         if not values["root"].strip() or not Path(values["root"]).is_absolute():
             messagebox.showerror("Settings", "Choose an absolute archive folder.")
+            return
+        if values["vlc_path"] and (not Path(values["vlc_path"]).is_absolute()
+                                   or Path(values["vlc_path"]).name.casefold() != "vlc.exe"):
+            messagebox.showerror("Playback", "Browse to your vlc.exe or clear the path.")
             return
         def save():
             before = self.archive.settings()
@@ -663,31 +702,38 @@ class App:
         if old:
             view.delete(*old)
 
-    def thumbnail(self, url, display, avatar=False):
-        if not isinstance(url, str) or not url:
+    def thumbnail(self, url, display, avatar=False, cover=False, local=None, ready=None):
+        if not local and (not isinstance(url, str) or not url):
             return
-        key = (url, avatar)
+        key = (local or url, avatar, cover)
         if key in self.thumbnail_cache:
             image = self.thumbnail_cache[key]
-            if image:
+            if image and (ready is None or ready()):
                 display(image)
             return
         if key in self.thumbnail_urls:
+            if ready is not None:
+                self.thumbnail_waiters[key].append((display, ready))
             return
         try:
-            parts = urlsplit(url)
-            host = parts.hostname or ""
-            if parts.scheme != "https" or not (
-                host == "i.ytimg.com" or host.endswith(".ytimg.com") or host.endswith(".ggpht.com")
-                or host.endswith(".googleusercontent.com")
-            ):
-                return
+            if not local:
+                parts = urlsplit(url)
+                host = parts.hostname or ""
+                if parts.scheme != "https" or not (
+                    host == "i.ytimg.com" or host.endswith(".ytimg.com") or host.endswith(".ggpht.com")
+                    or host.endswith(".googleusercontent.com")
+                ):
+                    return
             ffmpeg = tool("ffmpeg")
         except (RuntimeError, ValueError):
             return
         self.thumbnail_urls.add(key)
+        self.thumbnail_waiters[key] = [(display, ready)] if ready is not None else []
         size = max(34, round(38 * self.root.winfo_fpixels("1i") / 96))
         scale = "scale=50:30:force_original_aspect_ratio=decrease"
+        if cover:
+            width = round(148 * self.scale)
+            scale = f"scale={width}:{round(width * 9 / 16)}:force_original_aspect_ratio=decrease"
         if avatar:
             scale = (f"scale={size}:{size}:force_original_aspect_ratio=increase,crop={size}:{size},format=rgba,"
                      "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
@@ -695,8 +741,12 @@ class App:
         def load():
             data = None
             try:
-                with urlopen(url, timeout=8) as response:
-                    source = response.read(2_000_000)
+                if local:
+                    with local.open("rb") as image:
+                        source = image.read(8_000_000)
+                else:
+                    with urlopen(url, timeout=8) as response:
+                        source = response.read(2_000_000)
                 result = subprocess.run(
                     [ffmpeg, "-v", "error", "-i", "pipe:0", "-vf",
                      scale, "-frames:v", "1",
@@ -714,9 +764,15 @@ class App:
                 self.thumbnail_cache[key] = tk.PhotoImage(data=data) if data else None
             except tk.TclError:
                 self.thumbnail_cache[key] = None
+            image = self.thumbnail_cache[key]
+            for callback, valid in self.thumbnail_waiters.pop(key):
+                if image and valid():
+                    callback(image)
         self.images.submit(load)
 
     def refresh(self):
+        if self.page == self.library.page:
+            self.library.refresh()
         creators = self.archive.creators()
         self.refresh_creators(creators)
         if self.page == self.detail and self.current:
@@ -776,6 +832,7 @@ class App:
 
     def close(self):
         self.closing = True
+        self.library.stop()
         self.archive.stop.set()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.images.shutdown(wait=False, cancel_futures=True)
@@ -805,7 +862,6 @@ def main():
             startup = "--startup" in sys.argv
             if not (settings["startup"] if startup else settings["background"]):
                 return
-            archive.verify()
             for ident in archive.due(startup=startup):
                 try:
                     archive.scan(ident)
